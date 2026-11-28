@@ -7,7 +7,7 @@ client: src/client.c src/proto.c
 	$(CC) $(CFLAGS) -o client src/client.c src/proto.c
 
 server: src/server.c src/sched.c src/jobs.c src/proto.c
-	$(CC) $(CFLAGS) -o server src/server.c src/sched.c src/jobs.c
+	$(CC) $(CFLAGS) -o server src/server.c src/sched.c src/jobs.c src/proto.c
 
 worker: src/worker.c src/proto.c
 	$(CC) $(CFLAGS) -o worker src/worker.c src/proto.c

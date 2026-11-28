@@ -4,3 +4,4 @@ server
 worker
 client
 *.o
+*.swp

@@ -1,5 +1,6 @@
 
 #include <stdlib.h>
+#include <time.h>
 #include "sched.h"
 
 
@@ -21,7 +22,21 @@ int queue_init(struct JobQueue *queue)
 
 int queue_enqueue(struct JobQueue *queue, void *data)
 {
+    return queue_enqueue_priority(queue, data, 0);
+}
+
+
+int queue_enqueue_priority(struct JobQueue *queue, void *data, int priority)
+{
     if (queue == NULL || data == NULL)
+        return -1;
+
+    if (priority < 0 || priority > 9)
+        return -1;
+
+    time_t now = time(NULL);
+
+    if (now == (time_t)-1)
         return -1;
 
     struct QueueNode *new_node = malloc(sizeof(struct QueueNode));
@@ -30,6 +45,8 @@ int queue_enqueue(struct JobQueue *queue, void *data)
         return -1;
 
     new_node->data = data;
+    new_node->priority = priority;
+    new_node->queued_at = now;
     new_node->next = NULL;
 
     if (pthread_mutex_lock(&queue->mutex) != 0) {
@@ -54,9 +71,16 @@ int queue_enqueue(struct JobQueue *queue, void *data)
 }
 
 
-void *queue_dequeue(struct JobQueue *queue)
+void *policy_next(struct JobQueue *queue, int policy, int aging_interval)
 {
     if (queue == NULL)
+        return NULL;
+
+    if (policy != POLICY_FIFO &&
+        policy != POLICY_PRIORITY_AGING)
+        return NULL;
+
+    if (policy == POLICY_PRIORITY_AGING && aging_interval <= 0)
         return NULL;
 
     if (pthread_mutex_lock(&queue->mutex) != 0)
@@ -67,21 +91,73 @@ void *queue_dequeue(struct JobQueue *queue)
         return NULL;
     }
 
-    struct QueueNode *temp = queue->head;
-    void *data = temp->data;
+    struct QueueNode *selected = queue->head;
+    struct QueueNode *selected_previous = NULL;
 
-    queue->head = queue->head->next;
+    
+    if (policy == POLICY_PRIORITY_AGING) {
+
+        time_t now = time(NULL);
+
+        if (now == (time_t)-1) {
+            pthread_mutex_unlock(&queue->mutex);
+            return NULL;
+        }
+
+        int selected_priority = selected->priority +
+            (int)(difftime(now, selected->queued_at) / aging_interval);
+
+        if (selected_priority > 9)
+            selected_priority = 9;
+
+        struct QueueNode *current = queue->head->next;
+        struct QueueNode *previous = queue->head;
+
+        while (current != NULL) {
+
+            int current_priority = current->priority +
+                (int)(difftime(now, current->queued_at) / aging_interval);
+
+            if (current_priority > 9)
+                current_priority = 9;
+
+            if (current_priority > selected_priority) {
+                selected = current;
+                selected_previous = previous;
+                selected_priority = current_priority;
+            }
+
+            previous = current;
+            current = current->next;
+        }
+    }
+
+    if (selected_previous == NULL)
+        queue->head = selected->next;
+    else
+        selected_previous->next = selected->next;
+
+    if (queue->tail == selected)
+        queue->tail = selected_previous;
+
+    queue->size--;
 
     if (queue->head == NULL)
         queue->tail = NULL;
 
-    queue->size--;
+    void *data = selected->data;
 
     pthread_mutex_unlock(&queue->mutex);
 
-    free(temp);
+    free(selected);
 
     return data;
+}
+
+
+void *queue_dequeue(struct JobQueue *queue)
+{
+    return policy_next(queue, POLICY_FIFO, 1);
 }
 
 
@@ -116,12 +192,14 @@ int queue_size(struct JobQueue *queue)
     return result;
 }
 
+
 void queue_destroy(struct JobQueue *queue)
 {
     if (queue == NULL)
         return;
 
-    pthread_mutex_lock(&queue->mutex);
+    if (pthread_mutex_lock(&queue->mutex) != 0)
+        return;
 
     struct QueueNode *current = queue->head;
 

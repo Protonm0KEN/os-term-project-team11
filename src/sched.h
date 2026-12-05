@@ -4,9 +4,14 @@
 
 #include <pthread.h>
 
+#define POLICY_FIFO 0
+#define POLICY_PRIORITY_AGING 1
+
 
 struct QueueNode {
     void *data;
+    int priority;
+    time_t queued_at;
     struct QueueNode *next;
 };
 
@@ -18,6 +23,7 @@ struct JobQueue {
     pthread_mutex_t mutex;
 };
 
+int queue_enqueue_priority(struct JobQueue *queue, void *data, int priority);
 
 int queue_init(struct JobQueue *queue);
 

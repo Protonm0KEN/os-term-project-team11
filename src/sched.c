@@ -71,6 +71,8 @@ int queue_enqueue_priority(struct JobQueue *queue, void *data, int priority)
 }
 
 
+
+
 void *policy_next(struct JobQueue *queue, int policy, int aging_interval)
 {
     if (queue == NULL)
@@ -94,7 +96,7 @@ void *policy_next(struct JobQueue *queue, int policy, int aging_interval)
     struct QueueNode *selected = queue->head;
     struct QueueNode *selected_previous = NULL;
 
-    
+
     if (policy == POLICY_PRIORITY_AGING) {
 
         time_t now = time(NULL);
@@ -104,8 +106,13 @@ void *policy_next(struct JobQueue *queue, int policy, int aging_interval)
             return NULL;
         }
 
-        int selected_priority = selected->priority +
-            (int)(difftime(now, selected->queued_at) / aging_interval);
+        int waited = (int)difftime(now, selected->queued_at);
+
+        if (waited < 0)
+            waited = 0;
+
+        int selected_priority =
+            selected->priority + waited / aging_interval;
 
         if (selected_priority > 9)
             selected_priority = 9;
@@ -115,8 +122,13 @@ void *policy_next(struct JobQueue *queue, int policy, int aging_interval)
 
         while (current != NULL) {
 
-            int current_priority = current->priority +
-                (int)(difftime(now, current->queued_at) / aging_interval);
+            waited = (int)difftime(now, current->queued_at);
+
+            if (waited < 0)
+                waited = 0;
+
+            int current_priority =
+                current->priority + waited / aging_interval;
 
             if (current_priority > 9)
                 current_priority = 9;
@@ -131,6 +143,7 @@ void *policy_next(struct JobQueue *queue, int policy, int aging_interval)
             current = current->next;
         }
     }
+
 
     if (selected_previous == NULL)
         queue->head = selected->next;
@@ -153,6 +166,7 @@ void *policy_next(struct JobQueue *queue, int policy, int aging_interval)
 
     return data;
 }
+
 
 
 void *queue_dequeue(struct JobQueue *queue)

@@ -37,4 +37,6 @@ int queue_size(struct JobQueue *queue);
 
 void queue_destroy(struct JobQueue *queue);
 
+void *policy_next(struct JobQueue *queue, int policy, int aging_interval);
+
 #endif

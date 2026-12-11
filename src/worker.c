@@ -192,5 +192,125 @@ static int run_job(const char *id, int timeout, const char *cmd) {
     return 0;
 }
  
-/*finishing jobs */
-
+/-------------------------------------------------------*finishing jobs */
+/* The job is reaped.  Decide the HONEST status, report, free the slot. */
+static void finish(struct job *j, int st) {
+    char status[64];
+ 
+    /* THE line that turns a timeout kill into KILLED and not DONE 0:
+       a job that died from a signal is never DONE; the reason we stored
+       when we sent the kill says which KILLED it is. */
+    if (WIFEXITED(st))
+        snprintf(status, sizeof status, "DONE %d", WEXITSTATUS(st));
+    else if (j->why == WHY_TIMEOUT)
+        snprintf(status, sizeof status, "KILLED TIMEOUT");
+    else if (j->why == WHY_CANCEL)
+        snprintf(status, sizeof status, "CANCELLED");
+    else
+        snprintf(status, sizeof status, "KILLED SIGNAL %d",
+                 WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+ 
+    kill(-j->pid, KILL_SIG);                      /* tidy leftover group members */
+    drain(j);
+    if (j->fd >= 0) { close(j->fd); j->fd = -1; }
+ 
+    log_line("job %s finished: %s (%zu bytes of output)", j->id, status, j->len);
+ 
+    /* at shutdown the report is best effort: header only, no output bytes */
+    if (send_report(j->id, shutting ? NULL : j->out, shutting ? 0 : j->len, status) < 0
+        && !shutting)
+        log_line("job %s: could not send report", j->id);
+ 
+    free(j->out);
+    memset(j, 0, sizeof *j);
+    j->fd = -1;
+}
+ 
+static void reap_all(void) {
+    int st;
+    pid_t pid;
+    while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
+        for (int i = 0; i < K; i++)
+            if (jobs[i].used && jobs[i].pid == pid) { finish(&jobs[i], st); break; }
+    }
+}
+ 
+/* ------------------------------------------------------------- shutdown */
+ 
+static void shutdown_all(int code) {
+    shutting = 1;
+    fcntl(sock, F_SETFL, O_NONBLOCK);             /* never hang on the server */
+    log_line("shutting down, killing %d job(s)", running());
+    for (int i = 0; i < K; i++)
+        if (jobs[i].used) kill_job(&jobs[i], WHY_SHUTDOWN);
+ 
+    long long end = now_ms() + SHUTDOWN_MS;
+    while (running() > 0 && now_ms() < end) {
+        reap_all();
+        if (running() > 0) poll(NULL, 0, 10);
+    }
+    if (running() > 0) log_line("%d job(s) could not be reaped in time", running());
+    close(sock);
+    exit(code);
+}
+ 
+/* ------------------------------------------------------- server messages */
+ 
+static void handle_line(char *line) {
+    size_t n = strlen(line);
+    if (n && line[n - 1] == '\r') line[n - 1] = '\0';
+ 
+    if (strncmp(line, "JOB ", 4) == 0) {
+        char id[32];
+        int to = 0, off = 0;
+        if (sscanf(line + 4, "%31s %d %n", id, &to, &off) < 2 || off == 0) {
+            log_line("bad JOB line ignored");
+            return;
+        }
+        const char *cmd = line + 4 + off;
+        /* the server keeps a free-slot count, so a free slot always exists */
+        if (run_job(id, to, cmd) < 0)
+            send_report(id, "worker: cannot start job\n", 25, "DONE 127");
+    } else if (strncmp(line, "CANCEL ", 7) == 0) {
+        const char *id = line + 7;
+        for (int i = 0; i < K; i++)
+            if (jobs[i].used && strcmp(jobs[i].id, id) == 0) {
+                log_line("cancel %s: killing group %d", id, (int)jobs[i].pid);
+                kill_job(&jobs[i], WHY_CANCEL);
+                return;
+            }
+        /* already finished: the server knows from its own table */
+    } else if (line[0]) {
+        log_line("unknown message ignored: %s", line);
+    }
+}
+ 
+static char   inbuf[INBUF_SIZE];
+static size_t inlen;
+ 
+/* Read what the server sent; cut it into lines (one read is not one line). */
+static void read_server(void) {
+    ssize_t r = read(sock, inbuf + inlen, sizeof inbuf - inlen - 1);
+    if (r < 0 && (errno == EINTR || errno == EAGAIN)) return;
+    if (r <= 0) {
+        log_line("server closed the connection");
+        shutdown_all(1);
+    }
+    inlen += (size_t)r;
+ 
+    size_t start = 0;
+    char *nl;
+    while ((nl = memchr(inbuf + start, '\n', inlen - start)) != NULL) {
+        *nl = '\0';
+        handle_line(inbuf + start);
+        start = (size_t)(nl - inbuf) + 1;
+    }
+    inlen -= start;
+    memmove(inbuf, inbuf + start, inlen);
+    if (inlen >= sizeof inbuf - 1) {
+        log_line("line from server too long");
+        shutdown_all(1);
+    }
+}
+ 
+/* ------------------------------------------------------------------ main */

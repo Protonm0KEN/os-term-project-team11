@@ -1,5 +1,6 @@
 #define _XOPEN_SOURCE 700
 #include "jobs.h"
+#include "journal.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -14,8 +15,13 @@ static int             jfd = -1;     // for now
 static pthread_mutex_t mu;
 
 
+static int apply_line(const char *line);
+
 int jobs_init(const char *journal_path) {
-    (void)journal_path; //thats for future use with journal.h
+    if (jfd >= 0) {
+        close(jfd);
+        jfd = -1;
+    }
     njobs = 0;
     next_seq = 1;
     jfd = -1;
@@ -38,6 +44,32 @@ int jobs_init(const char *journal_path) {
     if (mkdir("out", 0755) != 0 && errno != EEXIST) {
         return -1;
     }
+
+    if (journal_path != NULL) {
+        int rfd = journal_read_open(journal_path);
+        if (rfd >= 0) {
+            char line[JOURNAL_LINE];
+            while (journal_next(rfd, line, (int)sizeof(line)) == 1) {
+                (void)apply_line(line);
+            }
+            journal_read_close(rfd);
+        }
+
+        /* Post-replay fix-up: jobs left RUNNING return to QUEUED in memory only. */
+        for (int i = 0; i < njobs; i++) {
+            if (table[i].state == JOB_RUNNING) {
+                char fix[64];
+                snprintf(fix, sizeof(fix), "STATE %s QUEUED", table[i].id);
+                (void)apply_line(fix);
+            }
+        }
+
+        jfd = journal_open(journal_path);
+        if (jfd < 0) {
+            return -1;
+        }
+    }
+
     return 0;
 }
 
@@ -227,7 +259,9 @@ static int apply_line(const char *line) {
 }
 
 static int log_and_apply(const char *line) {
-    (void)jfd; // for later
+    if (jfd >= 0 && journal_append(jfd, line) != 0) {
+        return -1;
+    }
     return apply_line(line);
 }
 
@@ -355,13 +389,63 @@ out:
 }
 
 
-//later:
 cancel_result_t jobs_cancel(const char *id, int *worker_out) {
-    (void)id;
-    (void)worker_out;
-    return CANCEL_UNKNOWN;
+    cancel_result_t res = CANCEL_UNKNOWN;
+    if (worker_out != NULL) {
+        *worker_out = -1;
+    }
+
+    jobs_lock();
+
+    job_t *j = find_unlocked(id);
+    if (j == NULL) {
+        goto out;
+    }
+
+    if (jobs_is_finished(j)) {
+        res = CANCEL_ALREADY_FINISHED;
+        goto out;
+    }
+
+    if (j->state == JOB_QUEUED) {
+        if (jobs_set_state(j, JOB_CANCELLED, 0, KILL_NONE, -1) == 0) {
+            res = CANCEL_WAS_QUEUED;
+        }
+        goto out;
+    }
+
+    if (j->state == JOB_RUNNING) {
+        int running_worker = j->worker;
+        if (jobs_set_state(j, JOB_CANCELLED, 0, KILL_NONE, -1) == 0) {
+            if (worker_out != NULL) {
+                *worker_out = running_worker;
+            }
+            res = CANCEL_TELL_WORKER;
+        }
+        goto out;
+    }
+
+out:
+    jobs_unlock();
+    return res;
 }
 
+/*
+ * Worker-loss policy: when a worker disconnects, every job still RUNNING on
+ * that worker returns to QUEUED (via jobs_set_state) so another worker runs it
+ * from the start. Already-finished jobs (e.g., reported KILLED SIGNAL 9 on a
+ * clean SIGTERM shutdown) are untouched.
+ */
 void jobs_worker_lost(int worker) {
-    (void)worker;
+    if (worker < 0) {
+        return;
+    }
+
+    jobs_lock();
+    for (int i = 0; i < njobs; i++) {
+        if (table[i].state == JOB_RUNNING && table[i].worker == worker) {
+            jobs_set_state(&table[i], JOB_QUEUED, 0, KILL_NONE, -1);
+        }
+    }
+    jobs_unlock();
 }

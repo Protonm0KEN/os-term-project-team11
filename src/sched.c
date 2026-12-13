@@ -3,7 +3,6 @@
 #include <time.h>
 #include "sched.h"
 
-
 int queue_init(struct JobQueue *queue)
 {
     if (queue == NULL)
@@ -19,14 +18,15 @@ int queue_init(struct JobQueue *queue)
     return 0;
 }
 
-
-int queue_enqueue(struct JobQueue *queue, void *data)
+int queue_enqueue(struct JobQueue *queue, job_t *data)
 {
-    return queue_enqueue_priority(queue, data, 0);
+    if (data == NULL)
+        return -1;
+
+    return queue_enqueue_priority(queue, data, data->priority);
 }
 
-
-int queue_enqueue_priority(struct JobQueue *queue, void *data, int priority)
+int queue_enqueue_priority(struct JobQueue *queue, job_t *data, int priority)
 {
     if (queue == NULL || data == NULL)
         return -1;
@@ -70,10 +70,7 @@ int queue_enqueue_priority(struct JobQueue *queue, void *data, int priority)
     return 0;
 }
 
-
-
-
-void *policy_next(struct JobQueue *queue, int policy, int aging_interval)
+job_t *policy_next(struct JobQueue *queue, int policy, int aging_interval)
 {
     if (queue == NULL)
         return NULL;
@@ -95,7 +92,6 @@ void *policy_next(struct JobQueue *queue, int policy, int aging_interval)
 
     struct QueueNode *selected = queue->head;
     struct QueueNode *selected_previous = NULL;
-
 
     if (policy == POLICY_PRIORITY_AGING) {
 
@@ -144,7 +140,6 @@ void *policy_next(struct JobQueue *queue, int policy, int aging_interval)
         }
     }
 
-
     if (selected_previous == NULL)
         queue->head = selected->next;
     else
@@ -158,7 +153,7 @@ void *policy_next(struct JobQueue *queue, int policy, int aging_interval)
     if (queue->head == NULL)
         queue->tail = NULL;
 
-    void *data = selected->data;
+    job_t *data = selected->data;
 
     pthread_mutex_unlock(&queue->mutex);
 
@@ -167,13 +162,10 @@ void *policy_next(struct JobQueue *queue, int policy, int aging_interval)
     return data;
 }
 
-
-
-void *queue_dequeue(struct JobQueue *queue)
+job_t *queue_dequeue(struct JobQueue *queue)
 {
     return policy_next(queue, POLICY_FIFO, 1);
 }
-
 
 int queue_is_empty(struct JobQueue *queue)
 {
@@ -190,7 +182,6 @@ int queue_is_empty(struct JobQueue *queue)
     return result;
 }
 
-
 int queue_size(struct JobQueue *queue)
 {
     if (queue == NULL)
@@ -205,7 +196,6 @@ int queue_size(struct JobQueue *queue)
 
     return result;
 }
-
 
 void queue_destroy(struct JobQueue *queue)
 {

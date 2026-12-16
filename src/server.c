@@ -98,6 +98,34 @@ static void unregister_connection(int fd)
         if (connection_fds[i] == fd) {
             connection_fds[i] = -1;
             break;
+        }
+    }
+    pthread_mutex_unlock(&connections_mutex);
+}
+
+static void close_all_connections(void)
+{
+    int i;
+    pthread_mutex_lock(&connections_mutex);
+    for (i = 0; i < MAX_CONNECTIONS; ++i) {
+        if (connection_fds[i] >= 0) {
+            shutdown(connection_fds[i], SHUT_RDWR);
+            close(connection_fds[i]);
+            connection_fds[i] = -1;
+        }
+    }
+    pthread_mutex_unlock(&connections_mutex);
+}
+
+static struct Worker *find_worker_locked(int id)
+{
+    int i;
+    for (i = 0; i < MAX_WORKERS; ++i)
+        if (workers[i].active && workers[i].id == id) return &workers[i];
+    return NULL;
+}
+
+static struct Worker *find_free_worker_locked(void)
 {
     int i;
     for (i = 0; i < MAX_WORKERS; ++i)
@@ -170,7 +198,8 @@ static void dispatch_jobs(void)
         job_t *job;
         int worker_id, fd, timeout;
         char id[JOB_ID_MAX], cmd[JOB_CMD_MAX];
-       pthread_mutex_lock(&workers_mutex);
+
+        pthread_mutex_lock(&workers_mutex);
         w = find_free_worker_locked();
         if (!w) {
             pthread_mutex_unlock(&workers_mutex);
@@ -269,6 +298,27 @@ static void handle_cancel(int fd, const char *id)
     cancel_result_t result = jobs_cancel(id, &worker_id);
     if (result == CANCEL_UNKNOWN) {
         proto_send_err_unknown(fd, id);
+    } else if (result == CANCEL_ALREADY_FINISHED) {
+        proto_send_err_already_finished(fd, id);
+    } else {
+        if (result == CANCEL_TELL_WORKER) {
+            int worker_fd = -1;
+            pthread_mutex_lock(&workers_mutex);
+            struct Worker *w = find_worker_locked(worker_id);
+            if (w) {
+                worker_fd = w->fd;
+                pthread_mutex_lock(&w->send_mutex);
+            }
+            pthread_mutex_unlock(&workers_mutex);
+            if (worker_fd >= 0) {
+                proto_send_worker_cancel(worker_fd, id);
+                pthread_mutex_unlock(&w->send_mutex);
+            }
+        }
+        proto_send_ok_cancelled(fd, id);
+    }
+}
+
 static void handle_fetch(int fd, const char *id)
 {
     char path[sizeof(((job_t *)0)->out_path)];
@@ -358,7 +408,7 @@ static void worker_disconnected(int worker_id)
         w->active = 0;
         w->fd = -1;
         w->free_slots = 0;
- }
+    }
     pthread_mutex_unlock(&workers_mutex);
     jobs_worker_lost(worker_id);
     pthread_mutex_lock(&dispatch_mutex);
@@ -524,5 +574,3 @@ int main(int argc, char **argv)
         pthread_mutex_destroy(&workers[i].send_mutex);
     return 0;
 }
-
-

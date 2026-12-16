@@ -1,316 +1,322 @@
-Worker
- · C
 /* worker.c -- Member 3: worker and limits.  SOC 3010 term project.
- 
+
    ./worker <server-host> <server-port> [K]
- 
-   One single-threaded event loop (poll) watches:
-     - the TCP connection to the server,
-     - a self-pipe that signal handlers write into (SIGCHLD, SIGTERM, SIGINT),
-     - the output pipe of every running job.
-   Nothing in the loop ever blocks, so a timeout, a cancel or a SIGTERM is
-   noticed within a few milliseconds.  run_job() is the ONLY caller of fork.
- 
-   Wire format (agree / adapt with Member 1; every line ends in \n):
+
+   Threads as in the lectures (pthread_create / pthread_join / mutex):
+     main thread      reads lines from the server (read_line from net.h),
+                      starts jobs (run_job = the ONLY fork), handles CANCEL
+     one thread/job   reads the job's output pipe until end of file, then
+                      waitpid, decides the honest status, reports to the server
+     timeout thread   every second looks at the deadlines and kills the group
+   The table of running jobs is protected by one mutex.
+
+   Wire format (agree with Member 1; every header line ends in \n):
      worker -> server   HELLO <K>
      server -> worker   JOB <id> <timeout-seconds> <command to end of line>
      server -> worker   CANCEL <id>
-     worker -> server   REPORT <id> <nbytes> <status words...>\n<nbytes raw bytes of output>
-        status words:  DONE <code> | KILLED TIMEOUT | CANCELLED | KILLED SIGNAL <n>
-        The output is exactly nbytes long, so the server reads the header line
-        and then exactly nbytes (no end marker needed, no trailing newline). */
- 
-#define _GNU_SOURCE
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
+     worker -> server   REPORT <id> <nbytes> <status words>\n  then nbytes of output
+        status: DONE <code> | KILLED TIMEOUT | CANCELLED | KILLED SIGNAL <n> */
+
 #include <signal.h>
-#include <stdarg.h>
+#include <pthread.h>
 #include <sys/wait.h>
-#include <time.h>
 #include "net.h"
- 
-#define KILL_SIG   SIGKILL        /* the signal that kills a job's whole group  */
-#define OUT_MAX    (1 << 20)      /* keep at most 1 MiB of output per job       */
-#define INBUF_SIZE 16384          /* longest line the server may send           */
-#define SHUTDOWN_MS 1500          /* time allowed to kill + reap on SIGTERM     */
- 
-enum why { WHY_NONE, WHY_TIMEOUT, WHY_CANCEL, WHY_SHUTDOWN };
- 
-struct job {
+
+#define MAXK         32
+#define OUT_MAX      262144     /* we keep the first 256 KiB of a job's output */
+#define KILL_SIG     SIGKILL    /* the signal that kills a job's whole group   */
+
+#define WHY_NONE     0          /* why WE killed a job: waitpid cannot tell us */
+#define WHY_TIMEOUT  1
+#define WHY_CANCEL   2
+
+struct slot {                   /* one running job */
     int       used;
+    int       started;          /* its thread must be joined before reuse */
+    pthread_t tid;
     char      id[32];
-    pid_t     pid;               /* also the process-group id                  */
-    int       fd;                /* read end of the output pipe, -1 if closed  */
-    long long deadline;          /* monotonic ms: when the timeout fires       */
-    int       why;               /* WHY KILLED: waitpid cannot tell us         */
-    char     *out;
-    size_t    len, cap;
+    pid_t     pid;              /* also the process-group id; 0 = none    */
+    int       fd;               /* read end of the output pipe            */
+    int       deadline;         /* in seconds counted by timeout_thread   */
+    int       why;
+    int       len;
+    char      out[OUT_MAX];
 };
- 
-static int  sock = -1;
-static int  K = 1;
-static struct job *jobs;
-static int  selfpipe[2];
-static volatile sig_atomic_t got_term;
-static int  shutting;            /* 1 while we are shutting down              */
- 
-/* ---------------------------------------------------------------- helpers */
- 
-static long long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+
+struct slot slots[MAXK];
+int K = 1;
+int sock;
+int seconds_passed;
+int terminating;
+pthread_mutex_t table_lock  = PTHREAD_MUTEX_INITIALIZER;   /* the table  */
+pthread_mutex_t socket_lock = PTHREAD_MUTEX_INITIALIZER;   /* the socket */
+
+/* ------------------------------------------------------------ output */
+
+void print_message(char *msg, int n) {                    /* a line on the screen */
+    write(1, msg, n);
 }
- 
-static void log_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void log_line(const char *fmt, ...) {
-    va_list ap;
-    printf("worker: ");
-    va_start(ap, fmt);
-    vprintf(fmt, ap);
-    va_end(ap);
-    printf("\n");
-    fflush(stdout);
-}
- 
-static void on_signal(int sig) {            /* async-signal-safe: one write() */
-    int e = errno;
-    char c = (sig == SIGCHLD) ? 'C' : 'T';
-    if (sig != SIGCHLD) got_term = 1;
-    ssize_t r = write(selfpipe[1], &c, 1);
-    (void)r;
-    errno = e;
-}
- 
-/* Write all bytes.  Normally may wait for the server; while shutting down the
-   socket is non-blocking and we give up at once (report is best effort). */
-static int send_all(const char *buf, size_t n) {
+
+void write_all(char *buf, int n) {
+    int w;
     while (n > 0) {
-        ssize_t w = send(sock, buf, n, MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            if ((errno == EAGAIN || errno == EWOULDBLOCK) && !shutting) {
-                struct pollfd p = { sock, POLLOUT, 0 };
-                poll(&p, 1, 1000);
-                continue;
-            }
-            return -1;
-        }
-        buf += w; n -= (size_t)w;
+        w = write(sock, buf, n);
+        if (w <= 0) return;         /* server gone: best effort, never hang */
+        buf += w;
+        n -= w;
     }
-    return 0;
 }
- 
-static int send_report(const char *id, const char *out, size_t len, const char *status) {
+
+void send_report(char *id, char *out, int len, char *status) {
     char head[128];
-    snprintf(head, sizeof head, "REPORT %s %zu %s\n", id, len, status);
-    if (send_all(head, strlen(head)) < 0) return -1;
-    return len ? send_all(out, len) : 0;
+    int n = snprintf(head, sizeof head, "REPORT %s %d %s\n", id, len, status);
+    pthread_mutex_lock(&socket_lock);   /* header and output must stay together */
+    write_all(head, n);
+    write_all(out, len);
+    pthread_mutex_unlock(&socket_lock);
 }
- 
-/* ------------------------------------------------------------- job output */
- 
-static void append(struct job *j, const char *buf, size_t n) {
-    if (j->len >= OUT_MAX) return;               /* over the limit: drop it   */
-    if (n > OUT_MAX - j->len) n = OUT_MAX - j->len;
-    if (j->len + n > j->cap) {
-        size_t nc = j->cap ? j->cap * 2 : 4096;
-        while (nc < j->len + n) nc *= 2;
-        char *p = realloc(j->out, nc);
-        if (!p) return;
-        j->out = p; j->cap = nc;
+
+int to_number(char *s) {                        /* "42" -> 42 */
+    int v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (*s - '0');
+        s++;
     }
-    memcpy(j->out + j->len, buf, n);
-    j->len += n;
+    return v;
 }
- 
-/* Read everything the pipe holds right now (the pipe is non-blocking).
-   On end-of-file or error, close it: a descriptor must never leak. */
-static void drain(struct job *j) {
-    char buf[4096];
-    while (j->fd >= 0) {
-        ssize_t r = read(j->fd, buf, sizeof buf);
-        if (r > 0) { append(j, buf, (size_t)r); continue; }
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-        close(j->fd);                            /* EOF or real error         */
-        j->fd = -1;
-    }
+
+/* ------------------------------------------------------ SIGTERM / EOF */
+
+/* Kill every running job; the job threads then report KILLED SIGNAL 9 and the
+   last one exits.  alarm(2) guarantees we are gone within 2 s, whatever happens. */
+void handle_sigterm(int sig) {
+    int i, any = 0;
+    terminating = 1;
+    alarm(2);
+    for (i = 0; i < K; i++)
+        if (slots[i].used) {
+            any = 1;
+            if (slots[i].pid > 0) kill(-slots[i].pid, KILL_SIG);
+        }
+    if (!any) exit(0);
 }
- 
-/* ------------------------------------------------------ starting jobs */
- 
-static int running(void) {
-    int n = 0;
-    for (int i = 0; i < K; i++) n += jobs[i].used;
-    return n;
-}
- 
-static void kill_job(struct job *j, int why) {
-    if (j->why == WHY_NONE) j->why = why;        /* remember the FIRST reason */
-    kill(-j->pid, KILL_SIG);                     /* minus: the whole group    */
-}
- 
+
+/* ------------------------------------------------------------ run_job */
+
 /* The ONLY place in the program that calls fork. */
-static int run_job(const char *id, int timeout, const char *cmd) {
-    struct job *j = NULL;
-    for (int i = 0; i < K; i++) if (!jobs[i].used) { j = &jobs[i]; break; }
-    if (!j) return -1;
- 
-    int p[2];
-    if (pipe2(p, O_CLOEXEC) == -1) { perror("pipe2"); return -1; }
- 
-    pid_t pid = fork();
-    if (pid == -1) { perror("fork"); close(p[0]); close(p[1]); return -1; }
- 
-    if (pid == 0) {                               /* ---- child ---- */
-        setpgid(0, 0);                            /* its own process group    */
-        signal(SIGPIPE, SIG_DFL);                 /* we ignore it; jobs must not */
-        int dn = open("/dev/null", O_RDONLY);     /* stdin: not our terminal  */
-        if (dn >= 0) { dup2(dn, 0); if (dn > 0) close(dn); }
-        dup2(p[1], 1);                            /* stdout and stderr into   */
-        dup2(p[1], 2);                            /* the SAME pipe            */
-        /* every other descriptor (p[0], p[1], socket, self-pipe) is O_CLOEXEC
-           and disappears at exec */
+int run_job(struct slot *j, char *id, int timeout, char *cmd) {
+    int p[2], fd, n;
+    char msg[200];
+    pid_t pid;
+
+    if (pipe(p) == -1) return -1;
+    pid = fork();
+    if (pid == -1) { close(p[0]); close(p[1]); return -1; }
+
+    if (pid == 0) {                              /* ---- child ---- */
+        setpgid(0, 0);                           /* its own process group     */
+        signal(SIGPIPE, SIG_DFL);                /* we ignore it, jobs must not */
+        dup2(p[1], 1);                           /* stdout and stderr into    */
+        dup2(p[1], 2);                           /* the SAME pipe             */
+        for (fd = 3; fd < 256; fd++) close(fd);  /* pipe ends, socket, ...    */
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);   /* never split cmd */
-        _exit(127);
+        exit(127);
     }
- 
-    /* ---- parent ---- */
-    setpgid(pid, pid);                            /* also here: no race       */
-    close(p[1]);                                  /* parent never writes      */
-    fcntl(p[0], F_SETFL, O_NONBLOCK);
- 
-    memset(j, 0, sizeof *j);
-    j->used = 1;
+
+    setpgid(pid, pid);                           /* also in the parent: no race */
+    close(p[1]);                                 /* the parent never writes     */
+    pthread_mutex_lock(&table_lock);
     snprintf(j->id, sizeof j->id, "%s", id);
-    j->pid = pid;
     j->fd = p[0];
-    j->deadline = now_ms() + (long long)(timeout < 1 ? 1 : timeout) * 1000;
-    log_line("job %s started: pid %d, timeout %d s", id, (int)pid, timeout);
+    j->len = 0;
+    j->why = WHY_NONE;
+    j->deadline = seconds_passed + timeout + 1;  /* +1: whole seconds */
+    j->pid = pid;
+    pthread_mutex_unlock(&table_lock);
+
+    n = snprintf(msg, sizeof msg, "worker: job %s started: pid %d, timeout %d s\n",
+                 id, (int)pid, timeout);
+    print_message(msg, n);
+    if (terminating) kill(-pid, KILL_SIG);
     return 0;
 }
- 
-/-------------------------------------------------------*finishing jobs */
-/* The job is reaped.  Decide the HONEST status, report, free the slot. */
-static void finish(struct job *j, int st) {
-    char status[64];
- 
+
+/* --------------------------------------------------------- job thread */
+
+void *job_thread(void *arg) {
+    struct slot *j = arg;
+    char scratch[4096], status[64], msg[200];
+    int n, st, why, i, any, m;
+
+    for (;;) {                                   /* collect the output */
+        if (j->len < OUT_MAX) {
+            n = read(j->fd, j->out + j->len, OUT_MAX - j->len);
+            if (n > 0) j->len += n;
+        } else {
+            n = read(j->fd, scratch, sizeof scratch);   /* over the limit: drop */
+        }
+        if (n <= 0) break;                       /* end of file */
+    }
+    close(j->fd);
+
+    waitpid(j->pid, &st, 0);                     /* reaped: no zombie */
+
+    pthread_mutex_lock(&table_lock);
+    why = j->why;
+    j->pid = 0;
+    pthread_mutex_unlock(&table_lock);
+
     /* THE line that turns a timeout kill into KILLED and not DONE 0:
-       a job that died from a signal is never DONE; the reason we stored
-       when we sent the kill says which KILLED it is. */
+       only a normal exit is DONE; a job killed by a signal is KILLED, and
+       the reason we stored when we sent the kill says which one. */
     if (WIFEXITED(st))
         snprintf(status, sizeof status, "DONE %d", WEXITSTATUS(st));
-    else if (j->why == WHY_TIMEOUT)
+    else if (why == WHY_TIMEOUT)
         snprintf(status, sizeof status, "KILLED TIMEOUT");
-    else if (j->why == WHY_CANCEL)
+    else if (why == WHY_CANCEL)
         snprintf(status, sizeof status, "CANCELLED");
     else
-        snprintf(status, sizeof status, "KILLED SIGNAL %d",
-                 WIFSIGNALED(st) ? WTERMSIG(st) : 0);
- 
-    kill(-j->pid, KILL_SIG);                      /* tidy leftover group members */
-    drain(j);
-    if (j->fd >= 0) { close(j->fd); j->fd = -1; }
- 
-    log_line("job %s finished: %s (%zu bytes of output)", j->id, status, j->len);
- 
-    /* at shutdown the report is best effort: header only, no output bytes */
-    if (send_report(j->id, shutting ? NULL : j->out, shutting ? 0 : j->len, status) < 0
-        && !shutting)
-        log_line("job %s: could not send report", j->id);
- 
-    free(j->out);
-    memset(j, 0, sizeof *j);
-    j->fd = -1;
+        snprintf(status, sizeof status, "KILLED SIGNAL %d", WTERMSIG(st));
+
+    m = snprintf(msg, sizeof msg, "worker: job %s finished: %s (%d bytes of output)\n",
+                 j->id, status, j->len);
+    print_message(msg, m);
+    send_report(j->id, j->out, j->len, status);
+
+    pthread_mutex_lock(&table_lock);
+    j->used = 0;
+    any = 0;
+    for (i = 0; i < K; i++) any += slots[i].used;
+    pthread_mutex_unlock(&table_lock);
+    if (terminating && !any) exit(0);            /* last job gone: clean exit */
+    return NULL;
 }
- 
-static void reap_all(void) {
-    int st;
-    pid_t pid;
-    while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
-        for (int i = 0; i < K; i++)
-            if (jobs[i].used && jobs[i].pid == pid) { finish(&jobs[i], st); break; }
+
+/* ------------------------------------------------------ timeout thread */
+
+void *timeout_thread(void *arg) {
+    int i, n;
+    char msg[200];
+    struct slot *j;
+
+    for (;;) {
+        sleep(1);
+        pthread_mutex_lock(&table_lock);
+        seconds_passed++;
+        for (i = 0; i < K; i++) {
+            j = &slots[i];
+            if (j->used && j->pid > 0 && j->why == WHY_NONE
+                && seconds_passed >= j->deadline) {
+                n = snprintf(msg, sizeof msg, "worker: job %s: timeout, killing group %d\n",
+                             j->id, (int)j->pid);
+                print_message(msg, n);
+                j->why = WHY_TIMEOUT;
+                kill(-j->pid, KILL_SIG);         /* minus: the whole group */
+            }
+        }
+        pthread_mutex_unlock(&table_lock);
     }
+    return NULL;
 }
- 
-/* ------------------------------------------------------------- shutdown */
- 
-static void shutdown_all(int code) {
-    shutting = 1;
-    fcntl(sock, F_SETFL, O_NONBLOCK);             /* never hang on the server */
-    log_line("shutting down, killing %d job(s)", running());
-    for (int i = 0; i < K; i++)
-        if (jobs[i].used) kill_job(&jobs[i], WHY_SHUTDOWN);
- 
-    long long end = now_ms() + SHUTDOWN_MS;
-    while (running() > 0 && now_ms() < end) {
-        reap_all();
-        if (running() > 0) poll(NULL, 0, 10);
-    }
-    if (running() > 0) log_line("%d job(s) could not be reaped in time", running());
-    close(sock);
-    exit(code);
+
+/* ------------------------------------------------------- server lines */
+
+char *next_word(char **p) {          /* next word of the line, cut with \0 */
+    char *s = *p;
+    char *w;
+    while (*s == ' ') s++;
+    w = s;
+    while (*s && *s != ' ') s++;
+    if (*s) { *s = '\0'; s++; }
+    *p = s;
+    return w;
 }
- 
-/* ------------------------------------------------------- server messages */
- 
-static void handle_line(char *line) {
-    size_t n = strlen(line);
-    if (n && line[n - 1] == '\r') line[n - 1] = '\0';
- 
-    if (strncmp(line, "JOB ", 4) == 0) {
-        char id[32];
-        int to = 0, off = 0;
-        if (sscanf(line + 4, "%31s %d %n", id, &to, &off) < 2 || off == 0) {
-            log_line("bad JOB line ignored");
+
+void handle_server_line(char *line) {
+    char *p = line;
+    char *verb = next_word(&p);
+    char *id, *cmd, msg[200];
+    int i, k, n, timeout;
+    struct slot *j;
+
+    if (strcmp(verb, "JOB") == 0) {
+        id = next_word(&p);
+        timeout = to_number(next_word(&p));
+        cmd = p;                                 /* the rest of the line */
+        if (timeout < 1) timeout = 1;
+
+        pthread_mutex_lock(&table_lock);
+        i = -1;
+        for (k = 0; k < K; k++)
+            if (!slots[k].used) { i = k; break; }
+        if (i >= 0) slots[i].used = 1;           /* claim the slot */
+        pthread_mutex_unlock(&table_lock);
+
+        if (i < 0) {                             /* server broke the K rule */
+            send_report(id, "worker: busy\n", 13, "DONE 127");
             return;
         }
-        const char *cmd = line + 4 + off;
-        /* the server keeps a free-slot count, so a free slot always exists */
-        if (run_job(id, to, cmd) < 0)
+        j = &slots[i];
+        if (j->started) pthread_join(j->tid, NULL);   /* old thread is ending */
+        if (run_job(j, id, timeout, cmd) < 0) {
+            j->used = 0;
             send_report(id, "worker: cannot start job\n", 25, "DONE 127");
-    } else if (strncmp(line, "CANCEL ", 7) == 0) {
-        const char *id = line + 7;
-        for (int i = 0; i < K; i++)
-            if (jobs[i].used && strcmp(jobs[i].id, id) == 0) {
-                log_line("cancel %s: killing group %d", id, (int)jobs[i].pid);
-                kill_job(&jobs[i], WHY_CANCEL);
-                return;
+            return;
+        }
+        pthread_create(&j->tid, NULL, job_thread, j);
+        j->started = 1;
+    } else if (strcmp(verb, "CANCEL") == 0) {
+        id = next_word(&p);
+        pthread_mutex_lock(&table_lock);
+        for (i = 0; i < K; i++) {
+            j = &slots[i];
+            if (j->used && j->pid > 0 && strcmp(j->id, id) == 0) {
+                n = snprintf(msg, sizeof msg, "worker: cancel %s: killing group %d\n",
+                             id, (int)j->pid);
+                print_message(msg, n);
+                if (j->why == WHY_NONE) j->why = WHY_CANCEL;
+                kill(-j->pid, KILL_SIG);
             }
-        /* already finished: the server knows from its own table */
-    } else if (line[0]) {
-        log_line("unknown message ignored: %s", line);
+        }
+        pthread_mutex_unlock(&table_lock);
     }
 }
- 
-static char   inbuf[INBUF_SIZE];
-static size_t inlen;
- 
-/* Read what the server sent; cut it into lines (one read is not one line). */
-static void read_server(void) {
-    ssize_t r = read(sock, inbuf + inlen, sizeof inbuf - inlen - 1);
-    if (r < 0 && (errno == EINTR || errno == EAGAIN)) return;
-    if (r <= 0) {
-        log_line("server closed the connection");
-        shutdown_all(1);
+
+/* --------------------------------------------------------------- main */
+
+int main(int argc, char *argv[]) {
+    int port, n;
+    char msg[200], hello[32], line[8192];
+    pthread_t timer;
+
+    if (argc < 3 || argc > 4) {
+        n = snprintf(msg, sizeof msg, "usage: worker <server-host> <server-port> [K]\n");
+        write(2, msg, n);
+        return 2;
     }
-    inlen += (size_t)r;
- 
-    size_t start = 0;
-    char *nl;
-    while ((nl = memchr(inbuf + start, '\n', inlen - start)) != NULL) {
-        *nl = '\0';
-        handle_line(inbuf + start);
-        start = (size_t)(nl - inbuf) + 1;
-    }
-    inlen -= start;
-    memmove(inbuf, inbuf + start, inlen);
-    if (inlen >= sizeof inbuf - 1) {
-        log_line("line from server too long");
-        shutdown_all(1);
-    }
+    port = to_number(argv[2]);
+    if (argc == 4) K = to_number(argv[3]);
+    if (K < 1) K = 1;
+    if (K > MAXK) K = MAXK;
+
+    sock = client_connect(argv[1], port);
+    n = snprintf(msg, sizeof msg, "worker: connected to %s:%d, K=%d\n", argv[1], port, K);
+    print_message(msg, n);
+
+    signal(SIGPIPE, SIG_IGN);                    /* a dead server must not kill us */
+    signal(SIGTERM, handle_sigterm);
+    signal(SIGINT, handle_sigterm);
+
+    n = snprintf(hello, sizeof hello, "HELLO %d\n", K);
+    write_all(hello, n);
+
+    pthread_create(&timer, NULL, timeout_thread, NULL);
+
+    while (read_line(sock, line, sizeof line) > 0)
+        handle_server_line(line);
+
+    n = snprintf(msg, sizeof msg, "worker: server closed the connection\n");
+    print_message(msg, n);
+    handle_sigterm(0);                           /* kill, reap, exit within 2 s */
+    for (;;) sleep(1);
 }
- 
-/* ------------------------------------------------------------------ main */

@@ -517,7 +517,7 @@ int main(int argc, char **argv)
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGINT, on_sigterm);
 
-    if (jobs_init("jobs.journal") != 0) {
+    if (jobs_init("jobs.log") != 0) {
         fprintf(stderr, "server: jobs_init failed\n");
         return EXIT_FAILURE;
     }

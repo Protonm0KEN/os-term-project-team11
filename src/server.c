@@ -34,13 +34,15 @@ struct Worker {
     pthread_mutex_t send_mutex;
 };
 
-static int listen_fd = -1;
+static volatile sig_atomic_t listen_fd = -1;
 static volatile sig_atomic_t stop_requested = 0;
 static struct Worker workers[MAX_WORKERS];
 static int next_worker_id = 1;
 static int connection_fds[MAX_CONNECTIONS];
 static pthread_mutex_t workers_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t connections_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t connections_cond = PTHREAD_COND_INITIALIZER;
+static int active_connections = 0;
 static pthread_mutex_t dispatch_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct JobQueue job_queue;
 static int scheduling_policy = POLICY_FIFO;
@@ -50,7 +52,11 @@ static void on_sigterm(int signo)
 {
     (void)signo;
     stop_requested = 1;
-    if (listen_fd >= 0) close(listen_fd);
+    if (listen_fd >= 0) {
+        int fd = (int)listen_fd;
+        listen_fd = -1;
+        close(fd);
+    }
 }
 
 static int create_listener(int port)
@@ -82,6 +88,7 @@ static int register_connection(int fd)
     for (i = 0; i < MAX_CONNECTIONS; ++i) {
         if (connection_fds[i] == -1) {
             connection_fds[i] = fd;
+            active_connections++;
             pthread_mutex_unlock(&connections_mutex);
             return 0;
         }
@@ -97,6 +104,8 @@ static void unregister_connection(int fd)
     for (i = 0; i < MAX_CONNECTIONS; ++i) {
         if (connection_fds[i] == fd) {
             connection_fds[i] = -1;
+            if (active_connections > 0) active_connections--;
+            pthread_cond_broadcast(&connections_cond);
             break;
         }
     }
@@ -110,8 +119,6 @@ static void close_all_connections(void)
     for (i = 0; i < MAX_CONNECTIONS; ++i) {
         if (connection_fds[i] >= 0) {
             shutdown(connection_fds[i], SHUT_RDWR);
-            close(connection_fds[i]);
-            connection_fds[i] = -1;
         }
     }
     pthread_mutex_unlock(&connections_mutex);
@@ -237,9 +244,8 @@ static void dispatch_jobs(void)
         if (!w || w->fd != fd) {
             pthread_mutex_unlock(&workers_mutex);
             jobs_worker_lost(worker_id);
-            pthread_mutex_lock(&dispatch_mutex);
+            /* dispatch_mutex is already held by this dispatch_jobs() call. */
             rebuild_queue_locked();
-            pthread_mutex_unlock(&dispatch_mutex);
             continue;
         }
         pthread_mutex_lock(&w->send_mutex);
@@ -567,10 +573,45 @@ int main(int argc, char **argv)
     stop_requested = 1;
     printf("server: received SIGTERM, shutting down\n");
     fflush(stdout);
-    if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
+    if (listen_fd >= 0) {
+        int fd = (int)listen_fd;
+        listen_fd = -1;
+        close(fd);
+    }
+
+    /* Wake every connection thread. Each thread remains the owner of its fd
+       and closes it itself, avoiding a close/reuse/double-close race. */
     close_all_connections();
-    queue_destroy(&job_queue);
-    for (int i = 0; i < MAX_WORKERS; ++i)
-        pthread_mutex_destroy(&workers[i].send_mutex);
+
+    /* Detached connection threads are allowed to finish their cleanup.
+       Bound the wait so SIGTERM shutdown remains prompt. */
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 1;
+    deadline.tv_nsec += 500000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000L;
+    }
+
+    pthread_mutex_lock(&connections_mutex);
+    while (active_connections > 0) {
+        int rc = pthread_cond_timedwait(&connections_cond,
+                                        &connections_mutex, &deadline);
+        if (rc == ETIMEDOUT) break;
+    }
+    int threads_remaining = active_connections;
+    pthread_mutex_unlock(&connections_mutex);
+
+    /* Do not destroy queues or mutexes while detached threads may still be
+       unwinding. Process exit will reclaim them if the deadline was reached. */
+    if (threads_remaining == 0) {
+        queue_destroy(&job_queue);
+        for (int i = 0; i < MAX_WORKERS; ++i)
+            pthread_mutex_destroy(&workers[i].send_mutex);
+    } else {
+        fprintf(stderr, "server: shutdown deadline reached with %d connection(s) still exiting\n",
+                threads_remaining);
+    }
     return 0;
 }
